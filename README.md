@@ -55,22 +55,43 @@ Environment names include `PYTER_API_KEY`, `OPENAI_API_KEY`,
 
 ## Standalone binary
 
-On Linux x86_64, install the published one-file binary with:
+### Curl install + run (Linux x86_64)
 
 ```bash
 curl -fsSL https://github.com/cmyolo441-coder/pyter/releases/latest/download/install.sh | sh
+pyter
 ```
+
+The installer puts `pyter` in `~/.local/bin` by default and creates
+`~/.config/pyter/config.toml` if it does not exist. Add the printed directory to
+`PATH` if your shell does not already include `~/.local/bin`. If `config.toml`
+exists in the directory where `curl` is run, its provider settings are copied to
+the user-level config; no API key is embedded in the installer or binary.
+
+Fill in `~/.config/pyter/config.toml`:
+
+```toml
+[provider]
+OPENROUTER_API_KEY = "your-openrouter-api-key"
+AI_AGENT_MODEL = "your-model"
+AI_AGENT_API_MODE = "responses"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+```
+
+A `config.toml` in the directory where `pyter` is run takes precedence over the
+user-level config. `PYTER_CONFIG=/path/to/config.toml` selects an explicit file.
+Process environment variables take precedence. API keys are never embedded in
+source, release artifacts, or the installer.
 
 Optional installer overrides:
 
 ```text
 PYTER_INSTALL_DIR=$HOME/.local/bin
+PYTER_CONFIG_DIR=$HOME/.config/pyter
+PYTER_CONFIG=$HOME/.config/pyter/config.toml
 PYTER_VERSION=latest        # or a release tag / version, e.g. v0.1.0
 PYTER_REPO=cmyolo441-coder/pyter
 ```
-
-Run `pyter` from a directory containing `config.toml`, or export the provider
-variables in your shell. API keys are never embedded in the binary or installer.
 
 To rebuild the Linux x86_64 artifact from this checkout:
 

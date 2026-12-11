@@ -2521,6 +2521,14 @@ def _kill_process_tree(process: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _output_bytes(value: str | bytes | None) -> bytes:
+    if value is None:
+        return b""
+    if isinstance(value, bytes):
+        return value
+    return value.encode("utf-8", errors="replace")
+
+
 def run_command(
     command: str | Sequence[str],
     *,
@@ -2676,12 +2684,19 @@ def run_command(
         raw_stdout, raw_stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         timed_out = True
-        partial_stdout = exc.output or exc.stdout or b""
-        partial_stderr = exc.stderr or b""
-        if isinstance(partial_stdout, str):
-            partial_stdout = partial_stdout.encode("utf-8", errors="replace")
-        if isinstance(partial_stderr, str):
-            partial_stderr = partial_stderr.encode("utf-8", errors="replace")
+        partial_stdout = _output_bytes(exc.output or exc.stdout)
+        partial_stderr = _output_bytes(exc.stderr)
+        # On a heavily loaded system a very short timeout can expire before the
+        # child has emitted anything. Give already-flushed output a brief chance
+        # to arrive before terminating, while preserving output read so far.
+        if not partial_stdout and not partial_stderr:
+            try:
+                late_stdout, late_stderr = process.communicate(timeout=0.1)
+                partial_stdout = _output_bytes(late_stdout) or partial_stdout
+                partial_stderr = _output_bytes(late_stderr) or partial_stderr
+            except subprocess.TimeoutExpired as late_exc:
+                partial_stdout = _output_bytes(late_exc.output or late_exc.stdout) or partial_stdout
+                partial_stderr = _output_bytes(late_exc.stderr) or partial_stderr
         raw_stdout = partial_stdout
         raw_stderr = partial_stderr
         _kill_process_tree(process)

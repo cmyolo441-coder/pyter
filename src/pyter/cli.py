@@ -135,6 +135,24 @@ def _load_config(path: Path) -> None:
     )
 
 
+def _config_paths(cwd: Path) -> list[Path]:
+    paths: list[Path] = []
+    explicit = os.environ.get("PYTER_CONFIG")
+    if explicit:
+        explicit_path = Path(explicit).expanduser()
+        paths.append(explicit_path if explicit_path.is_absolute() else cwd / explicit_path)
+    paths.append(cwd / "config.toml")
+    home = Path.home()
+    if os.environ.get("PYTER_CONFIG_DIR"):
+        paths.append(Path(os.environ["PYTER_CONFIG_DIR"]).expanduser() / "config.toml")
+    xdg_config_home = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")).expanduser()
+    paths.append(xdg_config_home / "pyter" / "config.toml")
+    pyter_home = Path(os.environ.get("PYTER_HOME", home / ".pyter")).expanduser()
+    paths.append(pyter_home / "config.toml")
+    # Preserve order while avoiding reading the same file twice.
+    return list(dict.fromkeys(paths))
+
+
 def _split_command(raw: str) -> tuple[str, str]:
     body = raw.strip()[1:] if raw.strip().startswith("/") else raw.strip()
     command, _separator, args = body.partition(" ")
@@ -442,7 +460,8 @@ def main(argv: list[str] | None = None) -> int:
     if not cwd.is_dir():
         print(f"pyter: not a directory: {args.cwd}", file=sys.stderr)
         return 2
-    _load_config(cwd / "config.toml")
+    for config_path in _config_paths(cwd):
+        _load_config(config_path)
 
     console = Console()
     agent = Agent(

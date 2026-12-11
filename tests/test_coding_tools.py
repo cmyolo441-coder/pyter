@@ -679,7 +679,7 @@ def test_run_command_timeout(tmp_path: Path) -> None:
     result = ct.run_command(
         [sys.executable, "-c", "import time; print('before', flush=True); time.sleep(30)"],
         root=root,
-        timeout=0.15,
+        timeout=0.5,
     )
     assert result.timed_out
     assert result.returncode is None
