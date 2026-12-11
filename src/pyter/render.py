@@ -11,7 +11,7 @@ from rich.table import Table
 from rich.text import Text
 
 PRODUCT_NAME = os.environ.get("PYTER_PRODUCT_NAME", "Pyter")
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 ACCENT = "#63A8F8"  # Open Interpreter's ChatGPT Blue 200 accent.
 DEVELOPER_NAME = os.environ.get("PYTER_DEVELOPER", "Bittu Chauhan")
 TAGLINE = "Terminal AI Agent"
@@ -176,15 +176,19 @@ def render_tool(console: Console, name: str, args: dict[str, Any], output: str) 
 
 SHORTCUTS: list[tuple[str, str]] = [
     ("Enter", "submit"),
+    ("Alt+Enter", "insert a newline"),
     ("Ctrl+D", "quit"),
     ("Ctrl+C", "cancel / clear input"),
     ("?", "shortcuts when composer is empty"),
     ("/", "slash commands"),
-    ("Shift+Enter", "insert a newline, when supported by the terminal"),
+    ("↑/↓ or PgUp/PgDn", "select an approval option"),
+    ("Enter / 1-4", "confirm or quick-pick an approval option"),
+    ("Esc", "deny the pending approval"),
 ]
 
 COMMANDS: list[tuple[str, str]] = [
     ("/model [name]", "show or change what model to use"),
+    ("/provider [name]", "show or switch named providers from config.toml"),
     ("/new", "start a new chat"),
     ("/clear", "clear and start a new chat"),
     ("/status", "show current session configuration"),
@@ -196,6 +200,7 @@ COMMANDS: list[tuple[str, str]] = [
     ("/compact", "summarize conversation to preserve context"),
     ("/export [file]", "export conversation as Markdown"),
     ("/copy", "copy the last response when clipboard support exists"),
+    ("/permissions [mode]", "show or set approval mode: ask, auto, read-only, bypass"),
     ("/help", "show commands and shortcuts"),
     ("/quit", "exit"),
 ]

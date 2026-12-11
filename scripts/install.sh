@@ -72,10 +72,19 @@ if [ ! -f "$CONFIG_FILE" ]; then
     else
         cat > "$CONFIG_FILE" <<'EOF'
 [provider]
-OPENROUTER_API_KEY = ""
-AI_AGENT_MODEL = "your-model"
-AI_AGENT_API_MODE = "responses"
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+name = "openrouter"
+
+[providers.openrouter]
+api_key = ""
+base_url = "https://openrouter.ai/api/v1"
+model = "your-model"
+api_mode = "responses"
+
+[providers.tokenrouter]
+api_key = ""
+base_url = "https://api.tokenrouter.com/v1"
+model = "deepseek/deepseek-v4.1-flash-1017-free"
+api_mode = "chat_completions"
 EOF
         echo "Created provider config scaffold: $CONFIG_FILE"
     fi

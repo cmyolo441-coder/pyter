@@ -504,6 +504,16 @@ def test_apply_approval_mode_never_downgrades_deny() -> None:
     assert apply_approval_mode(ASK, ApprovalMode.READ_ONLY, mutating=True) == DENY
 
 
+def test_bypass_mode_parsing_and_semantics() -> None:
+    assert ApprovalMode.parse("bypass") == ApprovalMode.BYPASS
+    assert ApprovalMode.parse("yolo") == ApprovalMode.BYPASS
+    assert ApprovalMode.parse("danger") == ApprovalMode.BYPASS
+    assert ApprovalMode.parse("unrestricted") == ApprovalMode.BYPASS
+    assert apply_approval_mode(ASK, ApprovalMode.BYPASS) == ALLOW
+    assert apply_approval_mode(ASK, ApprovalMode.BYPASS, hard_ask=True) == ALLOW
+    assert apply_approval_mode(DENY, ApprovalMode.BYPASS) == DENY
+
+
 def test_workspace_trust_untrusted(workspace: Path) -> None:
     trusted = make_policy(workspace, workspace_trusted=True)
     untrusted = make_policy(workspace, workspace_trusted=False)

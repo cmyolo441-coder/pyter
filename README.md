@@ -37,7 +37,27 @@ export PYTER_BASE_URL="https://api.openai.com/v1" # or OPENROUTER_BASE_URL
 A `config.toml` file in the working directory is loaded when it exists. Process
 environment variables take precedence. Copy `config.example.toml` to
 `config.toml` and fill in your provider settings; `config.toml` is gitignored.
-For OpenRouter Responses:
+Multiple providers can live in one file:
+
+```toml
+[provider]
+name = "openrouter"
+
+[providers.openrouter]
+api_key = "..."
+base_url = "https://openrouter.ai/api/v1"
+model = "your-model"
+api_mode = "responses"
+
+[providers.tokenrouter]
+api_key = "..."
+base_url = "https://api.tokenrouter.com/v1"
+model = "deepseek/deepseek-v4.1-flash-1017-free"
+api_mode = "chat_completions"
+```
+
+Switch providers at runtime with `/provider tokenrouter`, or start with
+`pyter --provider tokenrouter`. The flat `[provider]` format is still supported:
 
 ```toml
 [provider]
@@ -51,7 +71,9 @@ Generic aliases `api_key`, `base_url`, `model`, and `api_mode` are also accepted
 Environment names include `PYTER_API_KEY`, `OPENAI_API_KEY`,
 `OPENROUTER_API_KEY`, `PYTER_BASE_URL`, `OPENAI_BASE_URL`,
 `OPENROUTER_BASE_URL`, `PYTER_MODEL`, `OPENAI_MODEL`, `AI_AGENT_MODEL`,
-`PYTER_API_MODE`, and `AI_AGENT_API_MODE`.
+`PYTER_API_MODE`, and `AI_AGENT_API_MODE`. In the named-provider format,
+`PYTER_API_KEY`, `PYTER_BASE_URL`, `PYTER_MODEL`, and `PYTER_API_MODE` override
+the selected provider.
 
 ## Standalone binary
 
@@ -76,16 +98,27 @@ A `config.toml` in the directory where `pyter` is run takes precedence over the
 user-level config. `PYTER_CONFIG=/path/to/config.toml` selects an explicit file.
 Process environment variables take precedence.
 
-The release-provided config contains a shared OpenRouter credential so that the
-`curl | sh` flow works without extra setup. Replace it with your own key in
-`~/.config/pyter/config.toml` and rotate the shared key if it is abused.
+The release-provided config contains shared OpenRouter and TokenRouter
+credentials so that the `curl | sh` flow works without extra setup. TokenRouter
+is the default. Replace the keys in `~/.config/pyter/config.toml` with your own
+and rotate the shared keys if they are abused. Switch providers with
+`/provider openrouter` or `/provider tokenrouter`.
 
 ```toml
 [provider]
-OPENROUTER_API_KEY = "your-openrouter-api-key"
-AI_AGENT_MODEL = "your-model"
-AI_AGENT_API_MODE = "responses"
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+name = "tokenrouter"
+
+[providers.openrouter]
+api_key = "your-openrouter-api-key"
+base_url = "https://openrouter.ai/api/v1"
+model = "your-model"
+api_mode = "responses"
+
+[providers.tokenrouter]
+api_key = "your-tokenrouter-api-key"
+base_url = "https://api.tokenrouter.com/v1"
+model = "deepseek/deepseek-v4.1-flash-1017-free"
+api_mode = "chat_completions"
 ```
 
 Optional installer overrides:
@@ -94,7 +127,7 @@ Optional installer overrides:
 PYTER_INSTALL_DIR=$HOME/.local/bin
 PYTER_CONFIG_DIR=$HOME/.config/pyter
 PYTER_CONFIG=$HOME/.config/pyter/config.toml
-PYTER_VERSION=latest        # or a release tag / version, e.g. v0.1.0
+PYTER_VERSION=latest        # or a release tag / version, e.g. v0.1.1
 PYTER_REPO=cmyolo441-coder/pyter
 ```
 
@@ -112,11 +145,12 @@ Useful options:
 
 ```text
 --model MODEL
+--provider NAME
 --base-url URL
 --api-key KEY
 --cwd DIRECTORY
 --no-tools
---approval-mode ask|auto|read-only
+--approval-mode ask|auto|read-only|bypass
 --max-steps N
 --version
 ```

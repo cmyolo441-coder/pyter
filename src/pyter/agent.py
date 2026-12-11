@@ -202,6 +202,25 @@ class Agent:
         self.messages = [{"role": "system", "content": self.system_prompt}]
         self.last_response = ""
 
+    def reconfigure(
+        self,
+        *,
+        model: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        api_mode: str | None = None,
+    ) -> None:
+        """Switch provider settings, discarding the cached API client."""
+        if model:
+            self.model = model
+        if api_key:
+            self.api_key = api_key
+        if base_url:
+            self.base_url = base_url
+        if api_mode:
+            self.api_mode = api_mode
+        self._client = None
+
     def _execute_tool_call(self, call_id: str, name: str, raw_arguments: str | None) -> str:
         args = _parse_arguments(raw_arguments)
         return execute_tool(

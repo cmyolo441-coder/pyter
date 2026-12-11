@@ -190,7 +190,7 @@ Policy loading
 :func:`load_policy_file` / :func:`policy_from_dict` load simple TOML or JSON
 rules.  Schema::
 
-    approval_mode = "ask"            # ask | auto | read-only
+    approval_mode = "ask"            # ask | auto | read-only | bypass
     workspace_trusted = false
     workspace_root = "."             # resolved against policy file dir
     allow_outside_workspace = false
@@ -271,6 +271,7 @@ class ApprovalMode(str, Enum):
     ASK = "ask"
     AUTO = "auto"
     READ_ONLY = "read-only"
+    BYPASS = "bypass"
 
     @classmethod
     def parse(cls, value: ApprovalMode | str | None) -> ApprovalMode:
@@ -292,6 +293,10 @@ class ApprovalMode(str, Enum):
             "read_only": cls.READ_ONLY,
             "deny": cls.READ_ONLY,
             "never": cls.READ_ONLY,
+            "bypass": cls.BYPASS,
+            "yolo": cls.BYPASS,
+            "danger": cls.BYPASS,
+            "unrestricted": cls.BYPASS,
         }
         if raw in aliases:
             return aliases[raw]
@@ -2421,12 +2426,20 @@ def apply_approval_mode(
     mutating: bool = False,
     hard_ask: bool = False,
 ) -> PermissionDecision:
-    """Apply approval-mode transformations; ``DENY`` can never be downgraded."""
+    """Apply approval-mode transformations; ``DENY`` can never be downgraded.
+
+    ``read-only`` turns mutating ``ASK`` outcomes into ``DENY``. ``auto``
+    approves ordinary ``ASK`` outcomes but leaves hard asks (critical or
+    explicitly protected actions) for the user. ``bypass`` approves every
+    ``ASK`` outcome, including hard asks; explicit ``DENY`` still wins.
+    """
     parsed_mode = ApprovalMode.parse(mode)
     if decision == PermissionDecision.DENY:
         return PermissionDecision.DENY
     if parsed_mode == ApprovalMode.READ_ONLY and mutating:
         return PermissionDecision.DENY
+    if parsed_mode == ApprovalMode.BYPASS and decision == PermissionDecision.ASK:
+        return PermissionDecision.ALLOW
     if parsed_mode == ApprovalMode.AUTO and decision == PermissionDecision.ASK and not hard_ask:
         return PermissionDecision.ALLOW
     return decision
