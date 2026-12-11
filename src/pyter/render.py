@@ -115,12 +115,17 @@ def render_notice(console: Console, message: str) -> None:
     console.print(Text("• " + message, style="dim"))
 
 
+def _clean_path(value: Any) -> str:
+    text = str(value or "")
+    return text[2:] if text.startswith("./") else text
+
+
 def _tool_target(name: str, args: dict[str, Any]) -> str:
     if name == "shell":
         return str(args.get("command", ""))
     if name == "list_directory":
-        return str(args.get("path", "."))
-    return str(args.get("path", ""))
+        return _clean_path(args.get("path", "."))
+    return _clean_path(args.get("path", ""))
 
 
 def _tool_title(name: str) -> str:
@@ -150,7 +155,7 @@ def render_tool_request(console: Console, name: str, args: dict[str, Any]) -> No
     line = Text("• ", style="magenta bold")
     line.append(verb, style="bold")
     line.append(" ")
-    line.append(str(args.get("path", "")))
+    line.append(_clean_path(args.get("path", "")))
     console.print(line)
 
 
@@ -180,16 +185,23 @@ SHORTCUTS: list[tuple[str, str]] = [
     ("Ctrl+D", "quit"),
     ("Ctrl+C", "cancel / clear input"),
     ("?", "shortcuts when composer is empty"),
-    ("/", "slash commands"),
+    ("/", "slash commands — ↑/↓ or PgUp/PgDn pick, Enter run"),
     ("↑/↓ or PgUp/PgDn", "select an approval option"),
     ("Enter / 1-4", "confirm or quick-pick an approval option"),
     ("Esc", "deny the pending approval"),
 ]
 
 COMMANDS: list[tuple[str, str]] = [
-    ("/model [name]", "show or change what model to use"),
+    ("/model [name[@effort]]", "show or change what model to use"),
+    ("/effort [level]", "show or change reasoning effort"),
     ("/provider [name]", "show or switch named providers from config.toml"),
     ("/new", "start a new chat"),
+    ("/resume", "resume a saved chat"),
+    ("/rename [title]", "rename the current chat"),
+    ("/fork", "fork the current chat"),
+    ("/archive", "archive the current chat and start fresh"),
+    ("/sessions", "list saved chats"),
+    ("/search <query>", "search saved chats"),
     ("/clear", "clear and start a new chat"),
     ("/status", "show current session configuration"),
     ("/pwd", "show current working directory"),

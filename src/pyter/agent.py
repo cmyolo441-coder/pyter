@@ -3,10 +3,13 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping
 
+from .effort import EffortLevel, apply_effort, validate_effort
 from .render import VERSION
 from .tools import Approver, Renderer, TOOL_SCHEMAS, execute_tool
+
 
 def _first_env(*names: str) -> str | None:
     for name in names:
@@ -16,10 +19,66 @@ def _first_env(*names: str) -> str | None:
     return None
 
 
+def _env_flag(*names: str) -> bool:
+    for name in names:
+        value = os.environ.get(name)
+        if value is not None:
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def _env_int(*names: str) -> int | None:
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            try:
+                parsed = int(str(value).strip())
+            except ValueError:
+                continue
+            if parsed > 0:
+                return parsed
+    return None
+
+
 DEFAULT_MODEL = _first_env("PYTER_MODEL", "OPENAI_MODEL", "AI_AGENT_MODEL") or "gpt-4o-mini"
 DEFAULT_BASE_URL = _first_env("PYTER_BASE_URL", "OPENAI_BASE_URL", "OPENROUTER_BASE_URL")
 DEFAULT_API_KEY = _first_env("PYTER_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY")
 DEFAULT_API_MODE = _first_env("PYTER_API_MODE", "AI_AGENT_API_MODE") or "chat_completions"
+
+# Conservative context-window fallbacks (tokens) for well-known model
+# families.  Used only for the auto-compaction threshold when neither the
+# user nor provider metadata configured ``context_window``.
+_BUILTIN_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
+    ("gpt-5", 272_000),
+    ("gpt-4.1", 1_047_576),
+    ("gpt-4o", 128_000),
+    ("o1", 200_000),
+    ("o3", 200_000),
+    ("o4", 200_000),
+    ("deepseek", 131_072),
+    ("qwen", 131_072),
+    ("llama", 131_072),
+    ("mistral", 32_768),
+    ("gemini", 1_000_000),
+    ("claude", 200_000),
+)
+
+
+def _builtin_context_window(model: str) -> int | None:
+    name = model.lower()
+    for needle, window in _BUILTIN_CONTEXT_WINDOWS:
+        if needle in name:
+            return window
+    return None
+
+
+def _is_context_overflow(exc: BaseException) -> bool:
+    """Heuristic for provider 'context length exceeded' style errors."""
+    text = str(exc).lower()
+    return "context" in text and any(
+        marker in text for marker in ("length", "maximum", "too long", "exceed", "limit")
+    )
+
 
 DEFAULT_SYSTEM_PROMPT = """You are Pyter, a careful terminal AI coding agent.
 You help users inspect, edit, and test software in the current working directory.
@@ -164,8 +223,29 @@ class Agent:
         approver: Approver | None = None,
         renderer: Renderer | None = None,
         client: Any | None = None,
+        effort: EffortLevel | str | None = None,
+        supports_reasoning_effort: bool | None = None,
+        max_tokens: int | None = None,
+        context_window: int | None = None,
     ) -> None:
         self.model = model or _first_env("PYTER_MODEL", "OPENAI_MODEL", "AI_AGENT_MODEL") or DEFAULT_MODEL
+        effort_value = effort if effort is not None else (_first_env("PYTER_EFFORT", "AI_AGENT_EFFORT") or EffortLevel.MEDIUM)
+        self.effort = validate_effort(effort_value)
+        self.supports_reasoning_effort = (
+            supports_reasoning_effort
+            if supports_reasoning_effort is not None
+            else _env_flag("PYTER_REASONING_EFFORT", "AI_AGENT_REASONING_EFFORT")
+        )
+        self.max_tokens = (
+            max_tokens
+            if max_tokens is not None
+            else _env_int("PYTER_MAX_TOKENS", "PYTER_MAX_COMPLETION_TOKENS", "AI_AGENT_MAX_TOKENS")
+        )
+        self.context_window = (
+            context_window
+            if context_window is not None
+            else _env_int("PYTER_CONTEXT_WINDOW", "PYTER_MAX_CONTEXT", "AI_AGENT_CONTEXT_WINDOW")
+        )
         self.cwd = Path(cwd or os.getcwd()).expanduser().resolve()
         self.api_key = api_key if api_key is not None else (_first_env("PYTER_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY") or DEFAULT_API_KEY)
         self.base_url = base_url if base_url is not None else (_first_env("PYTER_BASE_URL", "OPENAI_BASE_URL", "OPENROUTER_BASE_URL") or DEFAULT_BASE_URL)
@@ -209,16 +289,25 @@ class Agent:
         api_key: str | None = None,
         base_url: str | None = None,
         api_mode: str | None = None,
+        effort: EffortLevel | str | None = None,
+        max_tokens: int | None = None,
+        context_window: int | None = None,
     ) -> None:
         """Switch provider settings, discarding the cached API client."""
         if model:
             self.model = model
+        if effort is not None:
+            self.effort = validate_effort(effort)
         if api_key:
             self.api_key = api_key
         if base_url:
             self.base_url = base_url
         if api_mode:
             self.api_mode = api_mode
+        if max_tokens is not None:
+            self.max_tokens = max_tokens
+        if context_window is not None:
+            self.context_window = context_window
         self._client = None
 
     def _execute_tool_call(self, call_id: str, name: str, raw_arguments: str | None) -> str:
@@ -231,15 +320,84 @@ class Agent:
             renderer=self.renderer,
         )
 
-    def _run_chat(self, tools: list[dict[str, Any]] | None) -> str:
+    def _stream_chat_message(
+        self, request: dict[str, Any], on_delta: Callable[[str], None]
+    ) -> Any:
+        """Run a streaming Chat Completions request, returning an assistant message.
+
+        Content deltas are forwarded to ``on_delta`` as they arrive.  Tool-call
+        deltas are accumulated silently; streamed text is still real assistant
+        content, so it is safe to display even when tools follow.
+        """
+        content_parts: list[str] = []
+        tool_calls: dict[int, dict[str, str]] = {}
+        try:
+            stream = self.client.chat.completions.create(**request, stream=True)
+            for chunk in stream:
+                for choice in getattr(chunk, "choices", None) or []:
+                    delta = getattr(choice, "delta", None)
+                    if delta is None:
+                        continue
+                    text = getattr(delta, "content", None)
+                    if text:
+                        content_parts.append(text)
+                        on_delta(text)
+                    for call in getattr(delta, "tool_calls", None) or []:
+                        index = getattr(call, "index", 0) or 0
+                        slot = tool_calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                        call_id = getattr(call, "id", None)
+                        if call_id:
+                            slot["id"] += call_id
+                        function = getattr(call, "function", None)
+                        if function is not None:
+                            name = getattr(function, "name", None)
+                            if name:
+                                slot["name"] += name
+                            arguments = getattr(function, "arguments", None)
+                            if arguments:
+                                slot["arguments"] += arguments
+        except AgentError:
+            raise
+        except Exception as exc:
+            raise AgentError(f"Model request failed: {exc}") from exc
+
+        assembled_calls = [
+            SimpleNamespace(
+                id=slot["id"],
+                function=SimpleNamespace(name=slot["name"], arguments=slot["arguments"] or "{}"),
+            )
+            for _index, slot in sorted(tool_calls.items())
+        ]
+        return SimpleNamespace(content="".join(content_parts) or None, tool_calls=assembled_calls)
+
+    def _run_chat(
+        self,
+        tools: list[dict[str, Any]] | None,
+        on_delta: Callable[[str], None] | None = None,
+    ) -> str:
+        compacted = False
         for _step in range(self.max_steps):
             try:
                 request: dict[str, Any] = {"model": self.model, "messages": self.messages}
+                request = apply_effort(request, self.effort, supported=self.supports_reasoning_effort)
+                if self.max_tokens:
+                    request["max_tokens"] = self.max_tokens
                 if tools:
                     request["tools"] = tools
-                response = self.client.chat.completions.create(**request)
-                message = response.choices[0].message
+                if on_delta is not None:
+                    message = self._stream_chat_message(request, on_delta)
+                else:
+                    response = self.client.chat.completions.create(**request)
+                    message = response.choices[0].message
+            except AgentError as exc:
+                if self._compact_on_overflow(exc, compacted=compacted):
+                    compacted = True
+                    continue
+                raise
             except Exception as exc:
+                if self._compact_on_overflow(exc, compacted=compacted):
+                    compacted = True
+                    continue
                 raise AgentError(f"Model request failed: {exc}") from exc
 
             assistant_message = _message_to_assistant(message)
@@ -265,13 +423,21 @@ class Agent:
 
     def _run_responses(self, tools: list[dict[str, Any]] | None) -> str:
         responses_tools = _to_responses_tools(tools) if tools else None
+        compacted = False
         for _step in range(self.max_steps):
             try:
                 request: dict[str, Any] = {"model": self.model, "input": _to_responses_input(self.messages)}
+                if self.supports_reasoning_effort:
+                    request["reasoning"] = {"effort": self.effort.value}
+                if self.max_tokens:
+                    request["max_output_tokens"] = self.max_tokens
                 if responses_tools:
                     request["tools"] = responses_tools
                 response = self.client.responses.create(**request)
             except Exception as exc:
+                if self._compact_on_overflow(exc, compacted=compacted):
+                    compacted = True
+                    continue
                 raise AgentError(f"Model request failed: {exc}") from exc
 
             function_calls: list[dict[str, str]] = []
@@ -317,16 +483,56 @@ class Agent:
 
         raise AgentError(f"Reached maximum tool steps ({self.max_steps}) before a final answer.")
 
-    def run(self, prompt: str) -> str:
+    def estimate_context_tokens(self) -> int:
+        """Rough token estimate (chars/4) over the replayable message history."""
+        total = 0
+        for message in self.messages:
+            try:
+                total += len(json.dumps(message, ensure_ascii=False, default=str))
+            except (TypeError, ValueError):
+                total += len(str(message))
+        return max(1, total // 4)
+
+    def context_usage(self) -> tuple[int, int | None]:
+        """``(estimated_tokens, context_window)`` for status displays."""
+        return self.estimate_context_tokens(), self._effective_context_window()
+
+    def _effective_context_window(self) -> int | None:
+        return self.context_window or _builtin_context_window(self.model)
+
+    def _maybe_compact(self) -> None:
+        """Compact history when it approaches the effective context window."""
+        window = self._effective_context_window()
+        if not window:
+            return
+        if self.estimate_context_tokens() < int(window * 0.92):
+            return
+        try:
+            self.compact()
+        except AgentError:
+            pass
+
+    def _compact_on_overflow(self, exc: BaseException, *, compacted: bool) -> bool:
+        """Compact once and ask the caller to retry after a context overflow."""
+        if compacted or not _is_context_overflow(exc):
+            return False
+        try:
+            self.compact()
+        except AgentError:
+            return False
+        return True
+
+    def run(self, prompt: str, *, on_delta: Callable[[str], None] | None = None) -> str:
         """Run one user turn, executing requested tools until a final answer."""
         if not prompt.strip():
             return ""
         self.messages.append({"role": "user", "content": prompt})
+        self._maybe_compact()
         tools = TOOL_SCHEMAS if self.tools_enabled else None
         api_mode = self.api_mode.strip().lower().replace("-", "_")
         if api_mode in {"responses", "response", "openai_responses"}:
             return self._run_responses(tools)
-        return self._run_chat(tools)
+        return self._run_chat(tools, on_delta=on_delta)
 
     def export_markdown(self) -> str:
         """Export user/assistant content in a readable Markdown transcript."""
