@@ -55,15 +55,20 @@ chmod 0755 "$TMP_FILE"
 mv "$TMP_FILE" "$INSTALL_DIR/pyter"
 trap - EXIT HUP INT TERM
 
-# Create a user-level provider config scaffold. Never put secrets in the
-# downloadable installer or release artifacts.
+# Create a user-level provider config. A config.toml in the current directory
+# wins; otherwise the release-provided default config is downloaded; otherwise
+# a scaffold is written so the user can fill in their own credentials.
 CONFIG_DIR="${PYTER_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/pyter}"
 CONFIG_FILE="${PYTER_CONFIG:-$CONFIG_DIR/config.toml}"
 CONFIG_PARENT="$(dirname "$CONFIG_FILE")"
+CONFIG_URL="${PYTER_CONFIG_URL:-$(dirname "$DOWNLOAD_URL")/config.toml}"
 mkdir -p "$CONFIG_PARENT"
 if [ ! -f "$CONFIG_FILE" ]; then
     if [ -f "$PWD/config.toml" ]; then
         cp "$PWD/config.toml" "$CONFIG_FILE"
+        echo "Copied provider config: $CONFIG_FILE"
+    elif curl -fsSL "$CONFIG_URL" -o "$CONFIG_FILE" 2>/dev/null; then
+        echo "Downloaded provider config: $CONFIG_FILE"
     else
         cat > "$CONFIG_FILE" <<'EOF'
 [provider]
@@ -72,8 +77,8 @@ AI_AGENT_MODEL = "your-model"
 AI_AGENT_API_MODE = "responses"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 EOF
+        echo "Created provider config scaffold: $CONFIG_FILE"
     fi
-    echo "Created provider config: $CONFIG_FILE"
 fi
 
 echo "Installed Pyter to $INSTALL_DIR/pyter"

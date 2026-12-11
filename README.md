@@ -62,13 +62,23 @@ curl -fsSL https://github.com/cmyolo441-coder/pyter/releases/latest/download/ins
 pyter
 ```
 
-The installer puts `pyter` in `~/.local/bin` by default and creates
+The installer puts `pyter` in `~/.local/bin` by default and sets up
 `~/.config/pyter/config.toml` if it does not exist. Add the printed directory to
-`PATH` if your shell does not already include `~/.local/bin`. If `config.toml`
-exists in the directory where `curl` is run, its provider settings are copied to
-the user-level config; no API key is embedded in the installer or binary.
+`PATH` if your shell does not already include `~/.local/bin`.
 
-Fill in `~/.config/pyter/config.toml`:
+Config resolution during install:
+
+1. If `./config.toml` exists in the directory where `curl` is run, it is copied.
+2. Otherwise the default provider config shipped with the release is downloaded.
+3. If neither is available, a scaffold with empty credentials is written.
+
+A `config.toml` in the directory where `pyter` is run takes precedence over the
+user-level config. `PYTER_CONFIG=/path/to/config.toml` selects an explicit file.
+Process environment variables take precedence.
+
+The release-provided config contains a shared OpenRouter credential so that the
+`curl | sh` flow works without extra setup. Replace it with your own key in
+`~/.config/pyter/config.toml` and rotate the shared key if it is abused.
 
 ```toml
 [provider]
@@ -77,11 +87,6 @@ AI_AGENT_MODEL = "your-model"
 AI_AGENT_API_MODE = "responses"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 ```
-
-A `config.toml` in the directory where `pyter` is run takes precedence over the
-user-level config. `PYTER_CONFIG=/path/to/config.toml` selects an explicit file.
-Process environment variables take precedence. API keys are never embedded in
-source, release artifacts, or the installer.
 
 Optional installer overrides:
 
