@@ -96,7 +96,9 @@ Config resolution during install:
 
 A `config.toml` in the directory where `pyter` is run takes precedence over the
 user-level config. `PYTER_CONFIG=/path/to/config.toml` selects an explicit file.
-Process environment variables take precedence.
+Process environment variables take precedence. Re-running the installer upgrades
+a config created by the old shared-provider installer and keeps a `.bak` copy;
+custom configs are left alone unless `PYTER_CONFIG_FORCE=1` is set.
 
 The release-provided config contains shared OpenRouter and TokenRouter
 credentials so that the `curl | sh` flow works without extra setup. TokenRouter
@@ -127,6 +129,7 @@ Optional installer overrides:
 PYTER_INSTALL_DIR=$HOME/.local/bin
 PYTER_CONFIG_DIR=$HOME/.config/pyter
 PYTER_CONFIG=$HOME/.config/pyter/config.toml
+PYTER_CONFIG_FORCE=1        # replace an existing config (a .bak is kept)
 PYTER_VERSION=latest        # or a release tag / version, e.g. v0.1.1
 PYTER_REPO=cmyolo441-coder/pyter
 ```

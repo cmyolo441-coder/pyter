@@ -63,6 +63,26 @@ CONFIG_FILE="${PYTER_CONFIG:-$CONFIG_DIR/config.toml}"
 CONFIG_PARENT="$(dirname "$CONFIG_FILE")"
 CONFIG_URL="${PYTER_CONFIG_URL:-$(dirname "$DOWNLOAD_URL")/config.toml}"
 mkdir -p "$CONFIG_PARENT"
+
+# Replace a config created by the old shared-provider installer so existing
+# installs get the named OpenRouter + TokenRouter tables. Custom configs are
+# never overwritten. Set PYTER_CONFIG_FORCE=1 to replace any existing config.
+if [ "${PYTER_CONFIG_FORCE:-0}" = "1" ] && [ -f "$CONFIG_FILE" ]; then
+    cp "$CONFIG_FILE" "$CONFIG_FILE.bak"
+    rm -f "$CONFIG_FILE"
+    echo "Backed up old provider config: $CONFIG_FILE.bak"
+elif [ -f "$CONFIG_FILE" ] && ! grep -q '^\[providers\.' "$CONFIG_FILE" \
+    && grep -q 'AI_AGENT_MODEL = "meta/muse-ember-1.1:free"' "$CONFIG_FILE"; then
+    cp "$CONFIG_FILE" "$CONFIG_FILE.bak"
+    if curl -fsSL "$CONFIG_URL" -o "$CONFIG_FILE.tmp" 2>/dev/null; then
+        mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
+        echo "Updated provider config: $CONFIG_FILE (backup: $CONFIG_FILE.bak)"
+    else
+        rm -f "$CONFIG_FILE.tmp"
+        echo "Kept existing provider config: $CONFIG_FILE"
+    fi
+fi
+
 if [ ! -f "$CONFIG_FILE" ]; then
     if [ -f "$PWD/config.toml" ]; then
         cp "$PWD/config.toml" "$CONFIG_FILE"
