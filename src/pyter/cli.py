@@ -48,6 +48,93 @@ class CommandOutcome:
     prompt: str | None = None
 
 
+def _load_dotenv(path: Path) -> None:
+    """Load simple KEY=VALUE lines without overriding process environment."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key or key in os.environ:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        os.environ[key] = value
+
+
+def _set_env_if_unset(env_name: str, value: Any, alternatives: tuple[str, ...] = ()) -> None:
+    if value is None or value == "":
+        return
+    if os.environ.get(env_name):
+        return
+    if any(os.environ.get(name) for name in alternatives):
+        return
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return
+        value = value[0]
+    os.environ[env_name] = str(value)
+
+
+def _load_config(path: Path) -> None:
+    """Load provider settings from TOML without overriding process environment."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+        import tomli as tomllib
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    try:
+        config = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as exc:
+        print(f"pyter: invalid config file {path}: {exc}", file=sys.stderr)
+        return
+    if not isinstance(config, dict):
+        return
+
+    provider = config.get("provider")
+    provider_config = provider if isinstance(provider, dict) else {}
+    merged: dict[str, Any] = {**config, **provider_config}
+
+    def pick(*names: str) -> Any:
+        for name in names:
+            value = merged.get(name)
+            if value not in (None, ""):
+                return value
+        return None
+
+    _set_env_if_unset(
+        "PYTER_API_KEY",
+        pick("api_key", "apikey", "key", "PYTER_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "openrouter_api_key"),
+        ("PYTER_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"),
+    )
+    _set_env_if_unset(
+        "PYTER_BASE_URL",
+        pick("base_url", "api_base", "PYTER_BASE_URL", "OPENAI_BASE_URL", "OPENROUTER_BASE_URL", "openrouter_base_url"),
+        ("PYTER_BASE_URL", "OPENAI_BASE_URL", "OPENROUTER_BASE_URL"),
+    )
+    _set_env_if_unset(
+        "PYTER_MODEL",
+        pick("model", "models", "PYTER_MODEL", "OPENAI_MODEL", "AI_AGENT_MODEL", "ai_agent_model"),
+        ("PYTER_MODEL", "OPENAI_MODEL", "AI_AGENT_MODEL"),
+    )
+    _set_env_if_unset(
+        "PYTER_API_MODE",
+        pick("api_mode", "mode", "PYTER_API_MODE", "AI_AGENT_API_MODE", "ai_agent_api_mode"),
+        ("PYTER_API_MODE", "AI_AGENT_API_MODE"),
+    )
+
+
 def _split_command(raw: str) -> tuple[str, str]:
     body = raw.strip()[1:] if raw.strip().startswith("/") else raw.strip()
     command, _separator, args = body.partition(" ")
@@ -262,9 +349,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Pyter: a fully Python terminal AI agent with an Open Interpreter-style interface.",
     )
     parser.add_argument("prompt", nargs="*", help="Prompt to run once; omit for interactive mode.")
-    parser.add_argument("-m", "--model", default=None, help="Chat Completions model name.")
+    parser.add_argument("-m", "--model", default=None, help="Chat Completions or Responses model name.")
     parser.add_argument("--base-url", default=None, help="OpenAI-compatible API base URL.")
-    parser.add_argument("--api-key", default=None, help="API key (PYTER_API_KEY or OPENAI_API_KEY also works).")
+    parser.add_argument("--api-key", default=None, help="API key (PYTER_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY also works).")
     parser.add_argument("--cwd", default=os.getcwd(), help="Working directory for tools.")
     parser.add_argument("--no-tools", action="store_true", help="Disable local tools.")
     parser.add_argument(
@@ -355,6 +442,7 @@ def main(argv: list[str] | None = None) -> int:
     if not cwd.is_dir():
         print(f"pyter: not a directory: {args.cwd}", file=sys.stderr)
         return 2
+    _load_config(cwd / "config.toml")
 
     console = Console()
     agent = Agent(

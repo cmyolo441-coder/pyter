@@ -1,0 +1,65 @@
+#!/bin/sh
+# Install the Pyter standalone binary from a GitHub Release.
+set -eu
+
+REPO="${PYTER_REPO:-cmyolo441-coder/pyter}"
+VERSION="${PYTER_VERSION:-latest}"
+INSTALL_DIR="${PYTER_INSTALL_DIR:-${XDG_BIN_HOME:-$HOME/.local/bin}}"
+ASSET="pyter-linux-x86_64"
+
+# Accept either owner/repo or a GitHub repository URL for PYTER_REPO.
+REPO="${REPO%/}"
+REPO="${REPO%.git}"
+REPO="${REPO#https://github.com/}"
+REPO="${REPO#http://github.com/}"
+
+if [ "${PYTER_DOWNLOAD_URL:-}" ]; then
+    DOWNLOAD_URL="$PYTER_DOWNLOAD_URL"
+elif [ -n "${PYTER_DOWNLOAD_BASE:-}" ]; then
+    if [ "$VERSION" = "latest" ]; then
+        echo "PYTER_VERSION is required when PYTER_DOWNLOAD_BASE is set" >&2
+        exit 1
+    fi
+    DOWNLOAD_URL="${PYTER_DOWNLOAD_BASE%/}/$VERSION/$ASSET"
+elif [ "$VERSION" = "latest" ]; then
+    DOWNLOAD_URL="https://github.com/$REPO/releases/latest/download/$ASSET"
+else
+    case "$VERSION" in
+        v*) TAG="$VERSION" ;;
+        *) TAG="v$VERSION" ;;
+    esac
+    DOWNLOAD_URL="https://github.com/$REPO/releases/download/$TAG/$ASSET"
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+    echo "curl is required" >&2
+    exit 1
+fi
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+if [ "${PYTER_DOWNLOAD_URL:-}" ] || [ "${PYTER_DOWNLOAD_BASE:-}" ]; then
+    : # Caller explicitly supplied a test/custom artifact location.
+elif [ "$OS" != "Linux" ] || { [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "amd64" ]; }; then
+    echo "This release currently provides only Linux x86_64." >&2
+    echo "Install from source instead, or use a matching platform release." >&2
+    exit 1
+fi
+
+mkdir -p "$INSTALL_DIR"
+TMP_FILE="$(mktemp)"
+trap 'rm -f "$TMP_FILE"' EXIT HUP INT TERM
+
+curl -fsSL "$DOWNLOAD_URL" -o "$TMP_FILE"
+chmod 0755 "$TMP_FILE"
+mv "$TMP_FILE" "$INSTALL_DIR/pyter"
+trap - EXIT HUP INT TERM
+
+echo "Installed Pyter to $INSTALL_DIR/pyter"
+case ":$PATH:" in
+    *":$INSTALL_DIR:"*) ;;
+    *)
+        echo "Add this directory to PATH if needed:"
+        echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
+        ;;
+esac

@@ -80,7 +80,7 @@ def test_template_rendering_never_evaluates_code() -> None:
 
     scope = {"name": Evil(), "os": Evil()}
     # Attribute access on arbitrary objects is rejected; only Mapping keys read.
-    with pytest.raises(TemplateSyntaxError):
+    with pytest.raises(MissingVariableError):
         render_template("{{ name.attr }}", scope)
     with pytest.raises(TemplateSyntaxError):
         render_template("{{ name.__class__ }}", scope)
@@ -111,14 +111,10 @@ def test_dotted_keys_only_read_mapping_keys() -> None:
         def secret(self) -> str:  # pragma: no cover - must not be read
             raise RuntimeError("nope")
 
-    with pytest.raises(TemplateSyntaxError):  # `Sneaky` renders, but...
-        render_template("{{ obj.secret }}", {"obj": Sneaky()})  # rejected name? no...
-    # Actually `obj.secret` name syntax is valid; resolution only reads Mapping
-    # keys, so `Sneaky.secret` property is never touched; it's a missing key.
-    try:
+    # `obj.secret` name syntax is valid; resolution only reads Mapping keys,
+    # so `Sneaky.secret` property is never touched; it's a missing key.
+    with pytest.raises(MissingVariableError):
         render_template("{{ obj.secret }}", {"obj": Sneaky()})
-    except MissingVariableError:
-        pass
     # Confirm property not triggered:
     with pytest.raises(MissingVariableError):
         render_template("{{ obj.secret }}", {"obj": Sneaky()})

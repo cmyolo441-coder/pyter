@@ -722,6 +722,8 @@ def _match_filters(
 
 
 def _path_matches_any(rel_to_scan: str, rel_to_root: str, patterns: Sequence[str] | None, *, case_sensitive: bool) -> bool:
+    if not patterns:
+        return False
     return _match_filters(rel_to_scan, rel_to_root, patterns, case_sensitive=case_sensitive)
 
 
@@ -850,7 +852,7 @@ def list_tree(
             return
         try:
             with os.scandir(directory) as it:
-                children = sorted(list(it), key=lambda entry: (not entry.is_dir(follow_symlinks=False), entry.name.lower()))
+                children = sorted(list(it), key=lambda entry: entry.name.lower())
         except OSError:
             return
         for child in children:
@@ -1352,7 +1354,9 @@ def delete_file(
     """Delete one regular workspace file after explicit confirmation."""
 
     workspace = _root(root)
-    target = _safe_path(workspace, path)
+    target = _safe_path(workspace, path, allow_root=True)
+    if target == workspace:
+        raise CodingToolError(f"Refusing to delete non-file or directory: {path}")
     if target.is_symlink():
         raise PathEscapeError(f"Symlinked paths are not allowed: {path!r}")
     if not target.exists():
@@ -1651,15 +1655,10 @@ def _find_with_passes(lines: list[str], pattern: list[str], start: int, eof: boo
         return None
     start = max(0, min(start, len(lines)))
     pattern_len = len(pattern)
-    if eof and len(lines) >= pattern_len:
-        eof_start = len(lines) - pattern_len
-        search_start = max(eof_start, start)
-    else:
-        search_start = start
     end = len(lines) - pattern_len + 1
 
-    def scan(matcher: Callable[[str, str], bool]) -> int | None:
-        for i in range(search_start, max(search_start, end)):
+    def scan(matcher: Callable[[str, str], bool], scan_start: int) -> int | None:
+        for i in range(scan_start, max(scan_start, end)):
             if i + pattern_len > len(lines):
                 break
             ok = True
@@ -1671,19 +1670,40 @@ def _find_with_passes(lines: list[str], pattern: list[str], start: int, eof: boo
                 return i
         return None
 
-    found = scan(lambda a, b: a == b)
+    def scan_passes(scan_start: int) -> int | None:
+        found = scan(lambda a, b: a == b, scan_start)
+        if found is not None:
+            return found
+        found = scan(lambda a, b: a.rstrip() == b.rstrip(), scan_start)
+        if found is not None:
+            return found
+        found = scan(lambda a, b: a.strip() == b.strip(), scan_start)
+        if found is not None:
+            return found
+        found = scan(lambda a, b: _normalise_seek(a) == _normalise_seek(b), scan_start)
+        if found is not None:
+            return found
+        return None
+
+    if not eof:
+        return scan_passes(start)
+
+    actual_eof_start = max(len(lines) - pattern_len, start)
+    found = scan_passes(actual_eof_start)
     if found is not None:
         return found
-    found = scan(lambda a, b: a.rstrip() == b.rstrip())
-    if found is not None:
-        return found
-    found = scan(lambda a, b: a.strip() == b.strip())
-    if found is not None:
-        return found
-    found = scan(lambda a, b: _normalise_seek(a) == _normalise_seek(b))
-    if found is not None:
-        return found
-    return None
+
+    # ``*** End of File`` refers to the last content, not necessarily a final
+    # blank line.  Keep the strict EOF attempt above, then retry at EOF after
+    # excluding trailing blank lines.
+    content_len = len(lines)
+    while content_len > 0 and lines[content_len - 1].strip() == "":
+        content_len -= 1
+    trimmed_eof_start = max(0, content_len - pattern_len)
+    search_start = max(trimmed_eof_start, start)
+    if search_start == actual_eof_start:
+        return None
+    return scan_passes(search_start)
 
 
 def _compute_replacements(original_lines: list[str], path: str, chunks: list[_OiChunk]) -> list[tuple[int, int, list[str]]]:
@@ -1925,7 +1945,7 @@ def _parse_unified_diff(patch: str) -> list[_UnifiedFile]:
             header = lines[i]
             match = _HUNK_HEADER_RE.match(header)
             if match is None:
-                raise PatchError(f"Malformed unified hunk header: {header!r}")
+                raise PatchError(f"malformed unified hunk header: {header!r}")
             old_start = int(match.group(1))
             old_count = int(match.group(2)) if match.group(2) is not None else 1
             new_start = int(match.group(3))
@@ -1981,7 +2001,13 @@ def _parse_unified_diff(patch: str) -> list[_UnifiedFile]:
         rename_to = None
 
     if not files:
-        raise PatchError("No unified diff file headers found")
+        first_line = lines[0].strip() if lines else ""
+        if first_line.startswith(("--- ", "+++ ", "diff --git ", "@@ ")):
+            raise PatchError("No unified diff file headers found")
+        raise PatchError(
+            "The first line of the patch must be '*** Begin Patch' or a unified diff header; "
+            "No unified diff file headers found"
+        )
     return files
 
 
@@ -2648,19 +2674,30 @@ def run_command(
     timed_out = False
     try:
         raw_stdout, raw_stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         timed_out = True
+        partial_stdout = exc.output or exc.stdout or b""
+        partial_stderr = exc.stderr or b""
+        if isinstance(partial_stdout, str):
+            partial_stdout = partial_stdout.encode("utf-8", errors="replace")
+        if isinstance(partial_stderr, str):
+            partial_stderr = partial_stderr.encode("utf-8", errors="replace")
+        raw_stdout = partial_stdout
+        raw_stderr = partial_stderr
         _kill_process_tree(process)
         try:
-            raw_stdout, raw_stderr = process.communicate(timeout=5)
+            remaining_stdout, remaining_stderr = process.communicate(timeout=5)
+            raw_stdout = remaining_stdout or partial_stdout
+            raw_stderr = remaining_stderr or partial_stderr
         except subprocess.TimeoutExpired:
-            raw_stdout, raw_stderr = b"", b""
             try:
                 process.kill()
             except OSError:
                 pass
             try:
-                raw_stdout, raw_stderr = process.communicate(timeout=5)
+                remaining_stdout, remaining_stderr = process.communicate(timeout=5)
+                raw_stdout = remaining_stdout or partial_stdout
+                raw_stderr = remaining_stderr or partial_stderr
             except subprocess.TimeoutExpired:
                 pass
     duration = time.monotonic() - started

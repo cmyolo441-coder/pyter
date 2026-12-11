@@ -8,3 +8,5 @@ dist/
 *.egg-info/
 coverage.xml
 .pyter-session.md
+config.toml
+config.local.toml

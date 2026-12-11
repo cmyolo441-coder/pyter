@@ -3,14 +3,23 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .render import VERSION
 from .tools import Approver, Renderer, TOOL_SCHEMAS, execute_tool
 
-DEFAULT_MODEL = os.environ.get("PYTER_MODEL") or os.environ.get("OPENAI_MODEL") or "gpt-4o-mini"
-DEFAULT_BASE_URL = os.environ.get("PYTER_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
-DEFAULT_API_KEY = os.environ.get("PYTER_API_KEY") or os.environ.get("OPENAI_API_KEY")
+def _first_env(*names: str) -> str | None:
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return None
+
+
+DEFAULT_MODEL = _first_env("PYTER_MODEL", "OPENAI_MODEL", "AI_AGENT_MODEL") or "gpt-4o-mini"
+DEFAULT_BASE_URL = _first_env("PYTER_BASE_URL", "OPENAI_BASE_URL", "OPENROUTER_BASE_URL")
+DEFAULT_API_KEY = _first_env("PYTER_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY")
+DEFAULT_API_MODE = _first_env("PYTER_API_MODE", "AI_AGENT_API_MODE") or "chat_completions"
 
 DEFAULT_SYSTEM_PROMPT = """You are Pyter, a careful terminal AI coding agent.
 You help users inspect, edit, and test software in the current working directory.
@@ -63,6 +72,82 @@ def _parse_arguments(raw_arguments: str | None) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _field(value: Any, name: str) -> Any:
+    if isinstance(value, Mapping):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def _to_responses_input(messages: list[Message]) -> list[dict[str, Any]]:
+    """Convert replayable Chat Completions history to Responses API input."""
+    converted: list[dict[str, Any]] = []
+    for message in messages:
+        role = str(message.get("role") or "user")
+        content = message.get("content") or ""
+        if role == "tool":
+            converted.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": message.get("tool_call_id") or "",
+                    "output": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
+                }
+            )
+            continue
+        if role == "assistant" and message.get("tool_calls"):
+            if content:
+                converted.append({"role": "assistant", "content": content})
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") or {}
+                converted.append(
+                    {
+                        "type": "function_call",
+                        "call_id": call.get("id") or "",
+                        "name": function.get("name") or "",
+                        "arguments": function.get("arguments") or "{}",
+                    }
+                )
+            continue
+        converted.append({"role": role, "content": content})
+    return converted
+
+
+def _to_responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for tool in tools:
+        if tool.get("type") == "function" and tool.get("name"):
+            converted.append(tool)
+            continue
+        function = tool.get("function") or {}
+        converted.append(
+            {
+                "type": "function",
+                "name": function.get("name") or tool.get("name") or "",
+                "description": function.get("description") or tool.get("description") or "",
+                "parameters": function.get("parameters") or tool.get("parameters") or {"type": "object", "properties": {}},
+            }
+        )
+    return converted
+
+
+def _responses_output_text(response: Any) -> str:
+    output_text = _field(response, "output_text")
+    if isinstance(output_text, str) and output_text:
+        return output_text
+    pieces: list[str] = []
+    for item in _field(response, "output") or []:
+        if _field(item, "type") != "message":
+            continue
+        for part in _field(item, "content") or []:
+            text = _field(part, "text")
+            if isinstance(text, str):
+                pieces.append(text)
+            elif text is not None:
+                value = _field(text, "value")
+                if isinstance(value, str):
+                    pieces.append(value)
+    return "".join(pieces)
+
+
 class Agent:
     """A small OpenAI-compatible Chat Completions agent with local tools."""
 
@@ -80,10 +165,11 @@ class Agent:
         renderer: Renderer | None = None,
         client: Any | None = None,
     ) -> None:
-        self.model = model or DEFAULT_MODEL
+        self.model = model or _first_env("PYTER_MODEL", "OPENAI_MODEL", "AI_AGENT_MODEL") or DEFAULT_MODEL
         self.cwd = Path(cwd or os.getcwd()).expanduser().resolve()
-        self.api_key = api_key if api_key is not None else DEFAULT_API_KEY
-        self.base_url = base_url if base_url is not None else DEFAULT_BASE_URL
+        self.api_key = api_key if api_key is not None else (_first_env("PYTER_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY") or DEFAULT_API_KEY)
+        self.base_url = base_url if base_url is not None else (_first_env("PYTER_BASE_URL", "OPENAI_BASE_URL", "OPENROUTER_BASE_URL") or DEFAULT_BASE_URL)
+        self.api_mode = _first_env("PYTER_API_MODE", "AI_AGENT_API_MODE") or DEFAULT_API_MODE
         self.tools_enabled = tools_enabled
         self.max_steps = max(1, max_steps)
         self.system_prompt = system_prompt
@@ -99,7 +185,7 @@ class Agent:
             return self._client
         if not self.api_key:
             raise AgentError(
-                "No API key found. Set PYTER_API_KEY or OPENAI_API_KEY, "
+                "No API key found. Set PYTER_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY, "
                 "or pass --api-key. PYTER_BASE_URL can point to an OpenAI-compatible server."
             )
         try:
@@ -116,13 +202,17 @@ class Agent:
         self.messages = [{"role": "system", "content": self.system_prompt}]
         self.last_response = ""
 
-    def run(self, prompt: str) -> str:
-        """Run one user turn, executing requested tools until a final answer."""
-        if not prompt.strip():
-            return ""
-        self.messages.append({"role": "user", "content": prompt})
-        tools = TOOL_SCHEMAS if self.tools_enabled else None
+    def _execute_tool_call(self, call_id: str, name: str, raw_arguments: str | None) -> str:
+        args = _parse_arguments(raw_arguments)
+        return execute_tool(
+            name,
+            args,
+            cwd=self.cwd,
+            approver=self.approver,
+            renderer=self.renderer,
+        )
 
+    def _run_chat(self, tools: list[dict[str, Any]] | None) -> str:
         for _step in range(self.max_steps):
             try:
                 request: dict[str, Any] = {"model": self.model, "messages": self.messages}
@@ -143,14 +233,7 @@ class Agent:
 
             for call in tool_calls:
                 function = call.function
-                args = _parse_arguments(function.arguments)
-                output = execute_tool(
-                    function.name,
-                    args,
-                    cwd=self.cwd,
-                    approver=self.approver,
-                    renderer=self.renderer,
-                )
+                output = self._execute_tool_call(call.id, function.name, function.arguments)
                 self.messages.append(
                     {
                         "role": "tool",
@@ -160,6 +243,71 @@ class Agent:
                 )
 
         raise AgentError(f"Reached maximum tool steps ({self.max_steps}) before a final answer.")
+
+    def _run_responses(self, tools: list[dict[str, Any]] | None) -> str:
+        responses_tools = _to_responses_tools(tools) if tools else None
+        for _step in range(self.max_steps):
+            try:
+                request: dict[str, Any] = {"model": self.model, "input": _to_responses_input(self.messages)}
+                if responses_tools:
+                    request["tools"] = responses_tools
+                response = self.client.responses.create(**request)
+            except Exception as exc:
+                raise AgentError(f"Model request failed: {exc}") from exc
+
+            function_calls: list[dict[str, str]] = []
+            output_text = _responses_output_text(response)
+            for item in _field(response, "output") or []:
+                if _field(item, "type") != "function_call":
+                    continue
+                arguments = _field(item, "arguments") or "{}"
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments, ensure_ascii=False)
+                function_calls.append(
+                    {
+                        "id": str(_field(item, "call_id") or _field(item, "id") or ""),
+                        "name": str(_field(item, "name") or ""),
+                        "arguments": arguments,
+                    }
+                )
+
+            if not function_calls:
+                answer = output_text or ""
+                self.messages.append({"role": "assistant", "content": answer})
+                self.last_response = answer
+                return answer
+
+            serialized_calls = [
+                {
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {"name": call["name"], "arguments": call["arguments"]},
+                }
+                for call in function_calls
+            ]
+            self.messages.append({"role": "assistant", "content": output_text, "tool_calls": serialized_calls})
+            for call in function_calls:
+                output = self._execute_tool_call(call["id"], call["name"], call["arguments"])
+                self.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": output,
+                    }
+                )
+
+        raise AgentError(f"Reached maximum tool steps ({self.max_steps}) before a final answer.")
+
+    def run(self, prompt: str) -> str:
+        """Run one user turn, executing requested tools until a final answer."""
+        if not prompt.strip():
+            return ""
+        self.messages.append({"role": "user", "content": prompt})
+        tools = TOOL_SCHEMAS if self.tools_enabled else None
+        api_mode = self.api_mode.strip().lower().replace("-", "_")
+        if api_mode in {"responses", "response", "openai_responses"}:
+            return self._run_responses(tools)
+        return self._run_chat(tools)
 
     def export_markdown(self) -> str:
         """Export user/assistant content in a readable Markdown transcript."""
@@ -182,18 +330,26 @@ class Agent:
         if len(self.messages) <= 3:
             return "Conversation is already short."
         transcript = self.export_markdown()
+        instruction = "Summarize this conversation for future context. Preserve requirements, decisions, file paths, changes, tests, and unresolved work."
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "Summarize this conversation for future context. Preserve requirements, decisions, file paths, changes, tests, and unresolved work.",
-                    },
-                    {"role": "user", "content": transcript},
-                ],
-            )
-            summary = response.choices[0].message.content or ""
+            if self.api_mode.strip().lower().replace("-", "_") in {"responses", "response", "openai_responses"}:
+                response = self.client.responses.create(
+                    model=self.model,
+                    input=[
+                        {"role": "system", "content": instruction},
+                        {"role": "user", "content": transcript},
+                    ],
+                )
+                summary = _responses_output_text(response)
+            else:
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": instruction},
+                        {"role": "user", "content": transcript},
+                    ],
+                )
+                summary = response.choices[0].message.content or ""
         except Exception as exc:
             raise AgentError(f"Could not compact conversation: {exc}") from exc
         system = self.messages[0]

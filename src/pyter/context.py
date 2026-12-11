@@ -403,6 +403,68 @@ def _lookup(name: str, variables: Mapping[str, Any]) -> tuple[bool, Any]:
     return True, current
 
 
+def _validate_template_syntax(source: str) -> None:
+    """Validate template syntax without evaluating any placeholders."""
+    cursor = 0
+    length = len(source)
+    while cursor < length:
+        char = source[cursor]
+        # ---- escaped literals -------------------------------------------
+        if char == "\\":
+            if source.startswith("{{", cursor + 1):
+                cursor += 3
+                continue
+            if source.startswith("}}", cursor + 1):
+                cursor += 3
+                continue
+            if source.startswith("{", cursor + 1):
+                cursor += 2
+                continue
+            if source.startswith("}", cursor + 1):
+                cursor += 2
+                continue
+        # ---- literal brace escapes ---------------------------------------
+        if source.startswith("{{{{", cursor):
+            cursor += 4
+            continue
+        if source.startswith("}}}}", cursor):
+            cursor += 4
+            continue
+        # ---- mustache placeholders ---------------------------------------
+        if source.startswith("{{", cursor):
+            raw_start = cursor
+            end = source.find("}}", cursor + 2)
+            if end == -1:
+                raise TemplateSyntaxError(
+                    f"template placeholder at byte {raw_start} is missing `}}`"
+                )
+            inner = source[cursor + 2 : end]
+            raw = source[raw_start : end + 2]
+            if "{{" in inner:
+                raise TemplateSyntaxError(
+                    f"template placeholder starting at byte {raw_start} contains a nested `{{`"
+                )
+            name = inner.strip()
+            _check_name(name, raw)
+            cursor = end + 2
+            continue
+        if source.startswith("}}", cursor):
+            raise TemplateSyntaxError(f"template contains an unmatched `}}` at byte {cursor}")
+        # ---- single-brace placeholders -----------------------------------
+        if char == "{" and not source.startswith("{{", cursor):
+            end = source.find("}", cursor + 1)
+            if end != -1:
+                inner = source[cursor + 1 : end]
+                name = inner.strip()
+                if _FULL_NAME_RE.match(name) and _NAME_RE.match(name.split(".")[0]):
+                    raw = source[cursor : end + 1]
+                    _check_name(name, raw)
+                    cursor = end + 1
+                    continue
+                # Not a valid placeholder; emit `{` literally in rendering.
+        cursor += 1
+
+
 def _render_placeholder(
     inner: str,
     raw: str,
@@ -426,6 +488,11 @@ def _render_placeholder(
         if policy == "empty":
             return ""
         value = default  # policy == "default"
+    if isinstance(escape, str) and escape.lower() == "json":
+        try:
+            return json.dumps(value, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return json.dumps(_stringify(value), ensure_ascii=False)
     return _apply_escape(_stringify(value), escape)
 
 
@@ -456,6 +523,7 @@ def render_template(
       ``{{ }}`` placeholders raise :class:`TemplateSyntaxError`.
     """
     source = "" if template is None else str(template)
+    _validate_template_syntax(source)
     if not isinstance(variables, Mapping):
         if variables is None:
             variables = {}
@@ -613,7 +681,7 @@ class PromptTemplate:
             scope = dict(variables)
         else:
             raise TemplateRenderError("variables must be a mapping")
-        return render_template(
+        rendered = render_template(
             self.template,
             scope,
             missing=self.missing if missing is None else missing,
@@ -621,6 +689,7 @@ class PromptTemplate:
             escape=self.escape if escape is None else escape,
             extra=extra,
         )
+        return rendered.removesuffix("\n")
 
 
 class _RecordingMapping(Mapping):  # type: ignore[type-arg]
@@ -1749,7 +1818,7 @@ _MENTION_BOUNDARY_RE = re.compile(
 )
 _LINE_RANGE_SUFFIX_RE = re.compile(r"^(?P<path>.+?):(?P<start>\d+)(?:-(?P<end>\d+))?$")
 _INVALID_RANGE_SUFFIX_RE = re.compile(r"^(?P<path>.+?):(?P<start>\d+)-(?P<end>\d+)$")
-_TRAILING_PUNCTUATION = ",.;!?)]}\"'"
+_TRAILING_PUNCTUATION = ",.;!?)]}\"'`"
 
 
 @dataclass
@@ -1997,7 +2066,7 @@ def _read_file_attachment(
             "line_range": True,
         }
     else:
-        content = text
+        content = text.removesuffix("\n")
         rendered_truncated = original_truncated
         content, char_truncated = _truncate(content, max_chars, marker=TRUNCATION_MARKER)
         rendered_truncated = rendered_truncated or char_truncated
@@ -2026,12 +2095,29 @@ def _resolve_mention_path(
     path_value = raw_path[:-1] if folder_hint else raw_path
     if path_value == "":
         path_value = "."
-    return safe_resolve_within_root(
+    resolved = safe_resolve_within_root(
         workspace_root,
         path_value,
         current_directory=current_directory,
         must_exist=False,
     )
+    if resolved.exists() or resolved.is_symlink():
+        return resolved
+    expanded = Path(path_value).expanduser()
+    if expanded.is_absolute():
+        return resolved
+    workspace = _resolve_path(workspace_root)
+    if _resolve_path(current_directory or workspace) == workspace:
+        return resolved
+    fallback = safe_resolve_within_root(
+        workspace_root,
+        path_value,
+        current_directory=workspace,
+        must_exist=False,
+    )
+    if fallback.exists() or fallback.is_symlink():
+        return fallback
+    return resolved
 
 
 def resolve_mention(
@@ -2944,7 +3030,7 @@ Rendered sections are in ascending precedence order. On conflicts:
 3. User instructions for this session/task.
 4. Developer instructions (highest among rendered instructions; developer
    overrides user, which overrides project, which overrides base).
-5. Explicit system/developer/user instructions in the actual conversation
+5. Direct system/developer/user instructions in the actual conversation
    override any project instructions. Hard safety limits always win.
 
 Additional rendered context (environment, tools, permissions, repository

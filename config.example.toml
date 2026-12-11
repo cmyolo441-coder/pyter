@@ -1,0 +1,11 @@
+[provider]
+OPENROUTER_API_KEY = "your-openrouter-api-key"
+AI_AGENT_MODEL = "your-model"
+AI_AGENT_API_MODE = "responses"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+# Generic aliases also work:
+# api_key = "..."
+# base_url = "https://openrouter.ai/api/v1"
+# model = "your-model"
+# api_mode = "responses"

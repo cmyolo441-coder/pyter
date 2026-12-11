@@ -25,13 +25,62 @@ pyter "explain this repository"
 
 ## Model provider
 
-Pyter uses any OpenAI-compatible Chat Completions provider.
+Pyter uses any OpenAI-compatible Chat Completions provider. It can also use an
+OpenAI-compatible Responses provider by setting `AI_AGENT_API_MODE=responses`.
 
 ```bash
-export PYTER_API_KEY="..."       # or OPENAI_API_KEY
-export PYTER_MODEL="gpt-4o-mini" # or OPENAI_MODEL
-export PYTER_BASE_URL="https://api.openai.com/v1"
+export PYTER_API_KEY="..."       # or OPENAI_API_KEY / OPENROUTER_API_KEY
+export PYTER_MODEL="gpt-4o-mini" # or OPENAI_MODEL / AI_AGENT_MODEL
+export PYTER_BASE_URL="https://api.openai.com/v1" # or OPENROUTER_BASE_URL
 ```
+
+A `config.toml` file in the working directory is loaded when it exists. Process
+environment variables take precedence. Copy `config.example.toml` to
+`config.toml` and fill in your provider settings; `config.toml` is gitignored.
+For OpenRouter Responses:
+
+```toml
+[provider]
+OPENROUTER_API_KEY = "..."
+AI_AGENT_MODEL = "your-model"
+AI_AGENT_API_MODE = "responses"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+```
+
+Generic aliases `api_key`, `base_url`, `model`, and `api_mode` are also accepted.
+Environment names include `PYTER_API_KEY`, `OPENAI_API_KEY`,
+`OPENROUTER_API_KEY`, `PYTER_BASE_URL`, `OPENAI_BASE_URL`,
+`OPENROUTER_BASE_URL`, `PYTER_MODEL`, `OPENAI_MODEL`, `AI_AGENT_MODEL`,
+`PYTER_API_MODE`, and `AI_AGENT_API_MODE`.
+
+## Standalone binary
+
+On Linux x86_64, install the published one-file binary with:
+
+```bash
+curl -fsSL https://github.com/cmyolo441-coder/pyter/releases/latest/download/install.sh | sh
+```
+
+Optional installer overrides:
+
+```text
+PYTER_INSTALL_DIR=$HOME/.local/bin
+PYTER_VERSION=latest        # or a release tag / version, e.g. v0.1.0
+PYTER_REPO=cmyolo441-coder/pyter
+```
+
+Run `pyter` from a directory containing `config.toml`, or export the provider
+variables in your shell. API keys are never embedded in the binary or installer.
+
+To rebuild the Linux x86_64 artifact from this checkout:
+
+```bash
+python -m pip install pyinstaller
+sh scripts/build-binary.sh
+```
+
+The outputs are `dist/pyter-linux-x86_64`, `dist/install.sh`, and (after
+`OUTPUT_DIR` is set) matching artifacts in the selected output directory.
 
 Useful options:
 

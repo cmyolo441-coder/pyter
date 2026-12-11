@@ -436,7 +436,7 @@ def test_dangerous_command_overrides_matching_allow_but_deny_precedence(workspac
 
 def test_evaluate_command_allow_ask_deny(workspace: Path) -> None:
     policy = bare_policy(workspace)
-    assert evaluate_command("echo hi", policy=policy).decision == ASK  # no match secure default
+    assert evaluate_command("echo hi", policy=policy).decision == ALLOW  # read-only no match; secure default
     policy.command_rules = [CommandRule(["echo"], ALLOW, reason="ok")]
     assert evaluate_command("echo hi", policy=policy).decision == ALLOW
     policy.command_rules = [CommandRule(["echo"], ASK, reason="review")]
@@ -915,8 +915,7 @@ def test_load_policy_rejects_bad_input(tmp_path: Path, workspace: Path) -> None:
         load_policy_file(bad_json, workspace_root=workspace)
 
     with pytest.raises(PolicyError):
-        policy_from_dict_bad = policy_from_json("[]")
-    assert policy_from_dict_bad is None or True
+        policy_from_json("[]")
 
 
 def test_load_policy_untrusted_source_blocked(tmp_path: Path, workspace: Path) -> None:

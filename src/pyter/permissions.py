@@ -1024,8 +1024,16 @@ class PermissionPolicy:
         extra_command_rules: Iterable[CommandRule] = (),
         extra_filesystem_rules: Iterable[FilesystemRule] = (),
         extra_network_rules: Iterable[NetworkRule] = (),
+        tool_rules: Iterable[ToolRule] | None = None,
+        command_rules: Iterable[CommandRule] | None = None,
+        filesystem_rules: Iterable[FilesystemRule] | None = None,
     ) -> PermissionPolicy:
-        """Policy with conservative defaults; explicit DENY rules can be added."""
+        """Policy with conservative defaults; explicit DENY rules can be added.
+
+        ``tool_rules`` / ``command_rules`` / ``filesystem_rules`` are keyword
+        aliases for ``extra_tool_rules`` / ``extra_command_rules`` /
+        ``extra_filesystem_rules``.
+        """
         policy = cls(
             workspace_root=workspace_root,
             workspace_trusted=workspace_trusted,
@@ -1041,6 +1049,12 @@ class PermissionPolicy:
         policy.command_rules.extend(extra_command_rules)
         policy.filesystem_rules.extend(extra_filesystem_rules)
         policy.network_rules.extend(extra_network_rules)
+        if tool_rules is not None:
+            policy.tool_rules.extend(tool_rules)
+        if command_rules is not None:
+            policy.command_rules.extend(command_rules)
+        if filesystem_rules is not None:
+            policy.filesystem_rules.extend(filesystem_rules)
         return policy
 
 
@@ -1410,6 +1424,38 @@ def has_shell_meta(command: str) -> bool:
             return True
         i += 1
     return False
+
+
+_SHELL_WRITE_REDIRECTS = {">", ">>", ">|", "&>", "&>>", ">&"}
+
+
+def _extract_shell_write_paths(command: str | Sequence[str]) -> list[str]:
+    """Return concrete output-redirection targets (best effort, never executes)."""
+    if isinstance(command, str):
+        if not command.strip():
+            return []
+        try:
+            lexer = shlex.shlex(command, posix=os.name != "nt", punctuation_chars=True)
+            lexer.whitespace_split = True
+            tokens = list(lexer)
+        except ValueError:
+            tokens = _split_shell(command)
+    else:
+        tokens = [str(token) for token in command]
+
+    outputs: list[str] = []
+    for idx, token in enumerate(tokens[:-1]):
+        if token not in _SHELL_WRITE_REDIRECTS:
+            continue
+        target = tokens[idx + 1]
+        if not target:
+            continue
+        if token == ">&" and target in {"1", "2", "3", "4", "5", "6", "7", "8", "9", "&1", "&2", "-", "&-"}:
+            continue
+        if target in {"&1", "&2", "&-"}:
+            continue
+        outputs.append(target)
+    return outputs
 
 
 def _split_shell_operators(script: str) -> list[str]:
@@ -2404,7 +2450,7 @@ def _matching_rule_explanation(rule: Rule) -> str:
     decision = rule.decision.value
     reason = _rule_reason(rule)
     source = f" source={rule.source}" if getattr(rule, "source", "") else ""
-    return f"matched {_rule_kind(rule)} {decision} rule pattern={getattr(rule, 'pattern', '')!r}; {reason}{source}"
+    return f"matching {_rule_kind(rule)} {decision} rule pattern={getattr(rule, 'pattern', '')!r}; {reason}{source}"
 
 
 def _specificity(pattern: Any) -> int:
@@ -2871,11 +2917,15 @@ def evaluate_path(
     info = _prepare_path(root, raw_path)
     inside = info.resolved_contained
     matches: list[tuple[Rule, int]] = []
+    matching_other_access_non_deny = False
     for order, rule in enumerate(pol.filesystem_rules):
-        if not rule.applies_to(mode):
+        if not _path_matches_pattern(rule.pattern, info, root):
             continue
-        if _path_matches_pattern(rule.pattern, info, root):
-            matches.append((rule, order))
+        if not rule.applies_to(mode):
+            if rule.decision != PermissionDecision.DENY:
+                matching_other_access_non_deny = True
+            continue
+        matches.append((rule, order))
 
     matching_deny = any(rule.decision == PermissionDecision.DENY for rule, _order in matches)
 
@@ -2954,7 +3004,10 @@ def evaluate_path(
         combined = _combine_matching_rules(matches, subject=subject, checks=checks)
         if combined is None:
             if inside:
-                if mutating:
+                if matching_other_access_non_deny:
+                    decision = PermissionDecision.ASK
+                    explanation = f"matching rule(s) on path do not grant {mode}; explicit approval required: {info.resolved}"
+                elif mutating:
                     decision = PermissionDecision.ASK
                     explanation = (
                         f"no matching rule; {mode} inside trusted workspace requires explicit approval"
@@ -3091,16 +3144,35 @@ def evaluate_mutation(
     if lowered in SHELL_TOOLS or any(key in args_map for key in COMMAND_ARG_KEYS):
         command = _extract_command_arg(args_map)
         if command is not None:
+            raw_cwd = cwd or args_map.get("cwd") or root
             results.append(
                 evaluate_command(
                     command,
                     policy=pol,
                     workspace_root=root,
-                    cwd=cwd or args_map.get("cwd") or root,
+                    cwd=raw_cwd,
                     workspace_trusted=trusted,
                     approval_mode=ApprovalMode.ASK,
                 )
             )
+            command_cwd = Path(os.fspath(raw_cwd)).expanduser()
+            if not command_cwd.is_absolute():
+                command_cwd = root / command_cwd
+            command_cwd = command_cwd.resolve(strict=False)
+            for raw_redirect in _extract_shell_write_paths(command):
+                expanded_redirect = os.path.expanduser(raw_redirect)
+                redirect_path = Path(expanded_redirect)
+                check_path: Path | str = redirect_path if redirect_path.is_absolute() else command_cwd / redirect_path
+                results.append(
+                    evaluate_path(
+                        check_path,
+                        mode="write",
+                        policy=pol,
+                        workspace_root=root,
+                        workspace_trusted=trusted,
+                        approval_mode=ApprovalMode.ASK,
+                    )
+                )
 
     for raw_path in _extract_path_args(args_map):
         results.append(
