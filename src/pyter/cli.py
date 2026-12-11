@@ -780,6 +780,15 @@ def handle_slash_command(
             except ValueError as exc:
                 render_error(console, str(exc))
                 return CommandOutcome()
+            if (
+                provider is not None
+                and provider.active != args
+                and args in {cfg.model for cfg in provider.providers.values() if cfg.model}
+            ):
+                for name, cfg in provider.providers.items():
+                    if cfg.model == args and name != provider.active:
+                        provider.switch(agent, name)
+                        break
             agent.model = selection.model
             agent.effort = selection.effort
             _apply_model_meta(agent)
@@ -788,11 +797,15 @@ def handle_slash_command(
                 f"Model set to `{agent.model}` · effort `{agent.effort.value}`",
             )
         else:
-            chosen = choose_model(console, agent)
+            chosen = choose_model(console, agent, provider=provider)
             if chosen:
-                agent.model = chosen
+                picked_provider, picked_model = chosen
+                if picked_provider and provider is not None and picked_provider != provider.active:
+                    provider.switch(agent, picked_provider)
+                agent.model = picked_model
                 _apply_model_meta(agent)
-                render_notice(console, f"Model set to `{agent.model}`")
+                where = f" via `{picked_provider}`" if picked_provider else ""
+                render_notice(console, f"Model set to `{agent.model}`{where}")
             else:
                 render_notice(console, f"Current model: `{agent.model}`")
         return CommandOutcome()
@@ -1250,6 +1263,10 @@ def _fetch_model_ids(agent: Agent) -> list[str]:
         response = agent.client.models.list(timeout=8)
     except Exception:
         return []
+    return _model_ids_from_response(response)
+
+
+def _model_ids_from_response(response: Any) -> list[str]:
     ids: list[str] = []
     seen: set[str] = set()
     for item in getattr(response, "data", None) or []:
@@ -1258,6 +1275,24 @@ def _fetch_model_ids(agent: Agent) -> list[str]:
             seen.add(str(model_id))
             ids.append(str(model_id))
     return ids[:500]
+
+
+def _fetch_provider_model_ids(provider: ProviderConfig) -> list[str]:
+    """Best-effort model list for a provider config using its own credentials."""
+    try:
+        from openai import OpenAI
+
+        api_key = provider.api_key or os.environ.get("PYTER_API_KEY")
+        if not api_key:
+            return []
+        kwargs: dict[str, Any] = {"api_key": api_key}
+        if provider.base_url:
+            kwargs["base_url"] = provider.base_url
+        client = OpenAI(**kwargs)
+        response = client.models.list(timeout=8)
+    except Exception:
+        return []
+    return _model_ids_from_response(response)
 
 
 _MODEL_META_CACHE: dict[str, dict[str, dict[str, int]]] = {}
@@ -1324,16 +1359,19 @@ def _apply_model_meta(agent: Agent, model_id: str | None = None) -> None:
         agent.context_window = info["context"]
 
 
+def _parse_allowed(raw: str | None) -> set[str] | None:
+    if not raw or raw.strip() == "*":
+        return None
+    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
 def _allowed_models() -> set[str] | None:
     """Optional model allowlist from ``PYTER_ALLOWED_MODELS`` (comma-separated).
 
     Entries match exactly or as an id prefix, so ``deepseek`` allows every
     ``deepseek/...`` model while a full id pins one model.
     """
-    raw = os.environ.get("PYTER_ALLOWED_MODELS", "").strip()
-    if not raw or raw == "*":
-        return None
-    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+    return _parse_allowed(os.environ.get("PYTER_ALLOWED_MODELS", ""))
 
 
 def _model_allowed(model_id: str, allowed: set[str]) -> bool:
@@ -1341,44 +1379,85 @@ def _model_allowed(model_id: str, allowed: set[str]) -> bool:
     return any(lowered == entry or lowered.startswith(entry) for entry in allowed)
 
 
-def choose_model(console: Console, agent: Agent) -> str | None:
-    """Interactive ``/model`` picker; returns a model id or None."""
+_MODEL_PICK_SEP = "\x1f"
+
+
+def choose_model(
+    console: Console,
+    agent: Agent,
+    provider: "ProviderSession | None" = None,
+) -> tuple[str | None, str] | None:
+    """Interactive ``/model`` picker.
+
+    Returns ``(provider_name, model_id)`` — ``provider_name`` is ``None`` when
+    the model belongs to the currently active provider — or ``None`` on cancel.
+    """
     if not sys.stdin.isatty():
         return None
-    models = _fetch_model_ids(agent)
-    if not models:
+    entries: list[tuple[str, str, list[str]]] = []
+    if provider is not None and len(provider.providers) > 1:
+        for name in sorted(provider.providers):
+            cfg = provider.providers[name]
+            ids = _fetch_provider_model_ids(cfg)
+            allowed = _parse_allowed(cfg.allowed_models) or _allowed_models()
+            if allowed is not None:
+                ids = [mid for mid in ids if _model_allowed(mid, allowed)]
+            for model_id in ids:
+                entries.append((name, model_id, [name]))
+    else:
+        models = _fetch_model_ids(agent)
+        allowed = _allowed_models()
+        if allowed is not None:
+            models = [mid for mid in models if _model_allowed(mid, allowed)]
+        for model_id in models:
+            entries.append(("", model_id, []))
+    if not entries and agent.model:
+        entries.append(("", agent.model, ["current model"]))
+    if not entries:
         render_notice(
             console,
             "Could not fetch a model list; use `/model <name>` to set one directly",
         )
         return None
-    # Free-tier models first (":free" suffix or "free" in the id), API order kept.
-    models = sorted(models, key=lambda mid: 0 if "free" in mid.lower() else 1)
-    allowed = _allowed_models()
-    if allowed is not None:
-        models = [mid for mid in models if _model_allowed(mid, allowed)]
+    # Free-tier models first (":free" suffix or "free" in the id), stable order kept.
+    entries.sort(key=lambda entry: 0 if "free" in entry[1].lower() else 1)
+    active = provider.active if provider is not None else ""
     options: list[tuple[str, str, str]] = []
-    for model_id in models:
-        tags = []
-        if model_id == agent.model:
-            tags.append("current model")
-        if "free" in model_id.lower():
+    seen_values: set[str] = set()
+    for provider_name, model_id, tags in entries:
+        if model_id == agent.model and (not provider_name or provider_name == active):
+            tags = [*tags, "current model"]
+        if "free" in model_id.lower() and "free tier" not in tags:
             tags.append("free tier")
-        options.append((model_id, model_id, " · ".join(tags)))
-    if agent.model not in {value for value, _label, _desc in options}:
+        value = f"{provider_name}{_MODEL_PICK_SEP}{model_id}" if provider_name else model_id
+        if value in seen_values:
+            continue
+        seen_values.add(value)
+        options.append((value, model_id, " · ".join(tags)))
+    if agent.model not in {value.split(_MODEL_PICK_SEP)[-1] for value, _l, _d in options}:
         options.insert(0, (agent.model, agent.model, "current model"))
     options.append(("__custom__", "Enter a custom model name…", ""))
-    picked = _choose_option("Select a model", options, current=agent.model)
+    current_value = (
+        f"{active}{_MODEL_PICK_SEP}{agent.model}"
+        if active and any(v.startswith(f"{active}{_MODEL_PICK_SEP}") for v, _l, _d in options)
+        else agent.model
+    )
+    picked = _choose_option("Select a model", options, current=current_value)
     if picked is None:
         return None
-    if picked != "__custom__":
-        return picked
-    try:
-        custom = PromptSession("Model name: ").prompt()
-    except (EOFError, KeyboardInterrupt):
-        return None
-    custom = custom.strip()
-    return custom or None
+    if picked == "__custom__":
+        try:
+            custom = PromptSession("Model name: ").prompt()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        custom = custom.strip()
+        return (None, custom) if custom else None
+    if _MODEL_PICK_SEP in picked:
+        provider_name, model_id = picked.split(_MODEL_PICK_SEP, 1)
+        if provider_name == active:
+            provider_name = ""
+        return (provider_name or None, model_id)
+    return (None, picked)
 
 
 def choose_permission_mode(current: str) -> str | None:
@@ -1472,6 +1551,7 @@ class ProviderSession:
         self.active = active if active in providers else (next(iter(providers), None))
 
     def switch(self, agent: Agent, name: str) -> None:
+        previous = self.providers.get(self.active) if self.active else None
         provider = self.providers[name]
         agent.reconfigure(
             model=provider.model,
@@ -1481,6 +1561,17 @@ class ProviderSession:
             max_tokens=_env_int_str(provider.max_tokens),
             context_window=_env_int_str(provider.context_window),
         )
+        # Keep PYTER_ALLOWED_MODELS in sync so `/model` filtering follows the
+        # active provider. Only replace env values this provider previously set.
+        env_allowed = os.environ.get("PYTER_ALLOWED_MODELS")
+        if provider.allowed_models:
+            os.environ["PYTER_ALLOWED_MODELS"] = provider.allowed_models
+        elif (
+            previous is not None
+            and previous.allowed_models
+            and env_allowed == previous.allowed_models
+        ):
+            os.environ.pop("PYTER_ALLOWED_MODELS", None)
         self.active = name
 
 
