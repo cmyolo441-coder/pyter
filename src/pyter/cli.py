@@ -209,6 +209,7 @@ class ProviderConfig:
     api_mode: str | None = None
     max_tokens: str | None = None
     context_window: str | None = None
+    allowed_models: str | None = None
 
 
 def _env_int_str(value: str | None) -> int | None:
@@ -246,6 +247,14 @@ def _read_toml(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _comma_join(value: Any) -> str | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, (list, tuple)):
+        return ",".join(str(item) for item in value if item not in (None, "")) or None
+    return str(value)
+
+
 def _provider_from_table(name: str, table: dict[str, Any]) -> ProviderConfig:
     return ProviderConfig(
         name=name,
@@ -255,6 +264,9 @@ def _provider_from_table(name: str, table: dict[str, Any]) -> ProviderConfig:
         api_mode=_pick(table, "api_mode", "mode"),
         max_tokens=_pick(table, "max_tokens", "max_completion_tokens"),
         context_window=_pick(table, "context_window", "max_context"),
+        allowed_models=_comma_join(
+            table.get("allowed_models") or table.get("allowed-models")
+        ),
     )
 
 
@@ -294,6 +306,7 @@ def _apply_provider(provider: ProviderConfig, *, force: bool = False) -> None:
         "PYTER_API_MODE": provider.api_mode,
         "PYTER_MAX_TOKENS": provider.max_tokens,
         "PYTER_CONTEXT_WINDOW": provider.context_window,
+        "PYTER_ALLOWED_MODELS": provider.allowed_models,
     }
     for env_name, value in values.items():
         if value in (None, ""):
@@ -396,6 +409,14 @@ def _load_config(path: Path) -> None:
         "PYTER_CONTEXT_WINDOW",
         pick("context_window", "max_context", "PYTER_CONTEXT_WINDOW", "AI_AGENT_CONTEXT_WINDOW"),
         ("PYTER_CONTEXT_WINDOW", "PYTER_MAX_CONTEXT", "AI_AGENT_CONTEXT_WINDOW"),
+    )
+    allowed_models = _comma_join(
+        pick("allowed_models", "allowed-models", "PYTER_ALLOWED_MODELS")
+    )
+    _set_env_if_unset(
+        "PYTER_ALLOWED_MODELS",
+        allowed_models,
+        ("PYTER_ALLOWED_MODELS",),
     )
 
 
@@ -1303,6 +1324,23 @@ def _apply_model_meta(agent: Agent, model_id: str | None = None) -> None:
         agent.context_window = info["context"]
 
 
+def _allowed_models() -> set[str] | None:
+    """Optional model allowlist from ``PYTER_ALLOWED_MODELS`` (comma-separated).
+
+    Entries match exactly or as an id prefix, so ``deepseek`` allows every
+    ``deepseek/...`` model while a full id pins one model.
+    """
+    raw = os.environ.get("PYTER_ALLOWED_MODELS", "").strip()
+    if not raw or raw == "*":
+        return None
+    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
+def _model_allowed(model_id: str, allowed: set[str]) -> bool:
+    lowered = model_id.lower()
+    return any(lowered == entry or lowered.startswith(entry) for entry in allowed)
+
+
 def choose_model(console: Console, agent: Agent) -> str | None:
     """Interactive ``/model`` picker; returns a model id or None."""
     if not sys.stdin.isatty():
@@ -1316,6 +1354,9 @@ def choose_model(console: Console, agent: Agent) -> str | None:
         return None
     # Free-tier models first (":free" suffix or "free" in the id), API order kept.
     models = sorted(models, key=lambda mid: 0 if "free" in mid.lower() else 1)
+    allowed = _allowed_models()
+    if allowed is not None:
+        models = [mid for mid in models if _model_allowed(mid, allowed)]
     options: list[tuple[str, str, str]] = []
     for model_id in models:
         tags = []
